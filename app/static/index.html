@@ -332,6 +332,7 @@
                   ({{ c.stale_publisher_waits }} RTMP release wait{{ c.stale_publisher_waits === 1 ? '' : 's' }})
                 </span>
                 <div v-if="c.state==='disabled'" class="muted" style="font-size:0.8rem">stopped via remote API</div>
+                <div v-if="c.in_mcm===false" class="muted" style="font-size:0.8rem" title="MCM no longer lists this stream (camera disconnected, or MCM restarting). The relay keeps retrying for 10 minutes before it is dropped.">missing from MCM, retrying</div>
               </td>
               <td>
                 <template v-if="cloud.api[c.stream_key]">

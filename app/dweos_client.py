@@ -132,12 +132,18 @@ def _mentions(value: Any, needle: str) -> bool:
 
 def find_device(bus_info: Optional[str], device_path: Optional[str] = None,
                 devices: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
-    """Match a camera by USB bus_info, falling back to its /dev/video path."""
+    """Match a camera by USB bus_info (its hub port).
+
+    The /dev/video path is used only when bus_info is unknown: device numbers
+    change on every re-enumeration, so when the port is known but DWE OS has
+    no camera there, failing is safer than guessing the wrong camera.
+    """
     devices = list_devices() if devices is None else devices
     if bus_info:
         for d in devices:
             if d.get("bus_info") == bus_info:
                 return d
+        raise DweOsError(f"DWE OS has no camera on USB port {bus_info!r}")
     if device_path:
         for d in devices:
             if _mentions(d, device_path):

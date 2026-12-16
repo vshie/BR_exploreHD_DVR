@@ -38,7 +38,8 @@ def rewrite_rtsp_host(rtsp_url: str, host: str = DVR_RTSP_HOST) -> str:
         port = parsed.port
         netloc = f"{host}:{port}" if port else host
         rewritten = urlunparse(parsed._replace(netloc=netloc))
-        logger.info("Rewrote MCM RTSP %s -> %s", rtsp_url, rewritten)
+        # Debug: this runs on every MCM poll.
+        logger.debug("Rewrote MCM RTSP %s -> %s", rtsp_url, rewritten)
         return rewritten
     except Exception as e:
         logger.warning("Failed to rewrite RTSP URL %r: %s", rtsp_url, e)
@@ -57,14 +58,16 @@ def _video_source_identity(vas: Dict[str, Any]) -> Dict[str, Optional[str]]:
     """Device path and USB bus info of a local (V4L2) MCM source.
 
     MCM reports e.g. ``{"Local": {"device_path": "/dev/video2",
-    "typ": {"Usb": "usb-0000:01:00.0-1.2"}}}``. The USB string is the V4L2
-    ``bus_info``, which is also how DWE OS identifies a camera.
+    "type": {"Usb": "usb-0000:01:00.0-1.2"}}}``. The USB string is the V4L2
+    ``bus_info``, which is also how DWE OS identifies a camera. It names the
+    hub port, so unlike ``device_path`` it survives re-enumeration.
+    (MCM 0.2.4 sends ``type``; ``typ`` is accepted too, as earlier code read it.)
     """
     src = vas.get("video_source") or {}
     local = src.get("Local") if isinstance(src, dict) else None
     if not isinstance(local, dict):
         return {"device_path": None, "bus_info": None}
-    typ = local.get("typ")
+    typ = local.get("type") or local.get("typ")
     bus_info = None
     if isinstance(typ, dict):
         usb = typ.get("Usb")

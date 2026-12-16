@@ -4,7 +4,7 @@ BlueOS extension for a **Raspberry Pi 5** used as a **multi-camera cloud uplink*
 
 **Cloud-only build.** Disk recording, USB storage, and downloads have been removed; the extension is a thin RTMP relay + Live viewer.
 
-This extension **does not configure MCM**. You must define streams in BlueOS (Video Streams / MCM UI, port **6020**). If **no** H264 RTSP streams are present after boot, the UI shows an error and **Retry**. If **fewer than four** streams exist, the relay runs for **all** streams returned by MCM and a warning is shown.
+This extension **does not configure MCM**. You must define streams in BlueOS (Video Streams / MCM UI, port **6020**). If **no** H264 RTSP streams are present after boot, the UI shows an error (and **Retry**); streams that appear later are picked up automatically. If **fewer than four** streams exist, the relay runs for **all** streams returned by MCM and a warning is shown.
 
 ## Features
 
@@ -73,6 +73,8 @@ What each piece does:
 | `PORT` | `4444` | Flask listen port (override if needed) |
 | `MCM_POLL_INTERVAL_S` | `1` | MCM `/streams` poll interval during boot |
 | `MCM_MAX_WAIT_S` | `60` | Max wait polling `/streams` at boot |
+| `MCM_STREAM_POLL_S` | `5` | How often the stream list is re-read from MCM after boot |
+| `STREAM_GONE_GRACE_S` | `600` | How long a stream missing from MCM keeps its relay (retrying) before it is dropped |
 | `DWEOS_BASE` | *(auto)* | DWE OS REST base URL (used to set camera bitrate). Leave unset: DWE OS's port changes between boots, so it is discovered from the BlueOS helper. Set only to pin a fixed URL. |
 | `BLUEOS_HELPER_BASE` | `http://127.0.0.1:81` | BlueOS helper, whose `/v1.0/web_services` list is used to find DWE OS's current port |
 
@@ -113,6 +115,11 @@ are addressed by their RTMP stream key (`bom_camNN`, see below).
   the extension re-applies the saved value if DWE OS reports something else.
   Returns 400 outside 1–10 Mbps and 502 if DWE OS can't be reached or doesn't
   confirm the value (the value is then not saved).
+- **Cameras are matched by USB hub port** (`bus_info`, from MCM), never by
+  `/dev/videoN`, which changes on every re-enumeration. exploreHD cameras all
+  share one serial number, so the port is their only stable identity: don't
+  swap cameras between hub ports. If DWE OS has no camera on a stream's port,
+  the bitrate call fails (502) rather than touching another camera.
 
 Each stream object:
 
@@ -122,10 +129,13 @@ Each stream object:
   "enabled": true, "relay_state": "running",
   "relay_restarts": 0, "relay_error": "",
   "bitrate_mbps_desired": 5.0, "bitrate_mbps_camera": 5.0,
-  "bus_info": "usb-0000:01:00.0-1.2", "device_path": "/dev/video2",
+  "in_mcm": true, "bus_info": "usb-0000:01:00.0-1.2", "device_path": "/dev/video2",
   "dweos_ok": true, "last_error": ""
 }
 ```
+
+`in_mcm` is `false` while MCM no longer lists the stream (see
+[Stream tracking](#stream-tracking)).
 
 `relay_state` is one of `running`, `restarting`, `waiting_for_rtmp_release`,
 `error`, `skipped`, `disabled` (stopped via this API), or `off` (global Cloud
@@ -138,6 +148,15 @@ curl -X POST $PI/api/streams/bom_cam05/stop
 curl -X POST $PI/api/streams/bom_cam05/start
 curl -X POST -H 'Content-Type: application/json' -d '{"mbps": 4}' $PI/api/streams/bom_cam05/bitrate
 ```
+
+## Stream tracking
+
+The stream list is re-read from MCM every `MCM_STREAM_POLL_S` (5 s), not just at boot. A failing camera can reset the whole USB hub, which renumbers every `/dev/video*` node, and MCM restarts or recreates streams while it recovers. On each poll:
+
+- **Listed streams** get their device path and hub port refreshed in place. ffmpeg is restarted only if a stream's RTSP URL changed, so a re-enumeration doesn't interrupt healthy relays.
+- **New streams** (a repaired camera, a stream added in MCM) get a relay straight away.
+- **Streams MCM stops listing** keep their relay, which keeps retrying on its normal backoff, for `STREAM_GONE_GRACE_S` (10 min). They're shown as `in_mcm: false` and "missing from MCM" in the Cloud tab, and listed in `/status` → `streams_missing`. After that the relay is dropped; it comes back automatically if the stream reappears.
+- **If MCM's API doesn't answer** (MCM restarting), the last known list is kept and `/status` → `mcm_poll_error` says why.
 
 ## Cloud RTMP relay
 

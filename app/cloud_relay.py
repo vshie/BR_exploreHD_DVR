@@ -174,6 +174,14 @@ _STALE_PUBLISHER_PATTERNS: List[str] = [
     "stream is busy",
 ]
 
+# Stderr lines that contain "failed"/"error" but are routine. The FLV muxer
+# prints "Failed to update header with correct filesize" every time the
+# output closes (RTMP isn't seekable), so it is always the last line of a
+# dying ffmpeg; letting it into last_error hid the real cause of every exit.
+_BENIGN_STDERR_PATTERNS: List[str] = [
+    "failed to update header with correct filesize",
+]
+
 
 def _stream_number_from_name(name: Optional[str]) -> Optional[int]:
     """Extract the camera number from a BlueOS/MCM stream name.
@@ -233,7 +241,7 @@ class Relay:
     def __init__(self, index: int, stream: Dict[str, Any]):
         self.index = index
         self.stream = stream
-        self.stream_key = _stream_key_for_stream(index, stream) or ""
+        self.stream_key = stream.get("stream_key") or _stream_key_for_stream(index, stream) or ""
         self.rtmp_url = _rtmp_url_for_key(self.stream_key) or ""
         # Per-stream sticky toggle from the remote control API. A disabled
         # relay is never started and reports state "disabled".
@@ -356,6 +364,8 @@ class Relay:
                     logger.warning(
                         f"[relay{self.index}] stale RTMP publisher: {text}"
                     )
+                elif any(p in low for p in _BENIGN_STDERR_PATTERNS):
+                    logger.debug(f"[relay{self.index}] ffmpeg: {text}")
                 elif "error" in low or "failed" in low or "not found" in low:
                     # `not found` catches "Option X not found." which
                     # ffmpeg prints at info level — that lone line is
@@ -424,7 +434,7 @@ class Relay:
                 "; ".join(tail)
                 if tail
                 else "ffmpeg exited immediately (no stderr captured)"
-            )
+            ) + f" (exit code {self._proc.returncode})"
             logger.error(f"[relay{self.index}] died on start: {msg}")
             self.last_error = msg[:500]
             self._proc = None
@@ -471,6 +481,7 @@ class Relay:
                 continue
             if self._stop.is_set():
                 break
+            exit_code = proc.returncode if proc is not None else None
 
             # ffmpeg has died (or hasn't been started yet). Decide
             # whether the next respawn deserves a quick or slow retry
@@ -545,7 +556,7 @@ class Relay:
                 wait_s = backoff + random.uniform(0, RECONNECT_JITTER_S)
                 self.state = "restarting"
                 logger.info(
-                    f"[relay{self.index}] ffmpeg exited after "
+                    f"[relay{self.index}] ffmpeg exited (code {exit_code}) after "
                     f"{ran_for:.1f}s; respawning in {wait_s:.1f}s "
                     f"(backoff base {backoff:.0f}s, attempt "
                     f"{self.restart_count + 1})"
@@ -593,6 +604,22 @@ class Relay:
             self._thread.join(timeout=10)
             self._thread = None
 
+    def update_stream(self, stream: Dict[str, Any]) -> None:
+        """Adopt fresh MCM details for this stream key.
+
+        Device path, port and presence change on every USB re-enumeration
+        without affecting the RTSP feed, so they are swapped in place. Only
+        a changed RTSP URL restarts ffmpeg (the watchdog respawns it).
+        """
+        old_url = self.stream.get("rtsp_url")
+        self.stream = stream
+        if stream.get("rtsp_url") != old_url:
+            logger.info(
+                f"[relay{self.index}] {self.stream_key} RTSP URL changed "
+                f"{old_url} -> {stream.get('rtsp_url')}; restarting ffmpeg"
+            )
+            self._stop_pipeline()
+
     def status_dict(self) -> Dict[str, Any]:
         next_wait_s = min(
             STALE_PUBLISHER_BACKOFF_MAX_S,
@@ -604,6 +631,11 @@ class Relay:
             "name": self.stream.get("name"),
             "stream_id": self.stream.get("stream_id"),
             "rtsp_url": self.stream.get("rtsp_url"),
+            "bus_info": self.stream.get("bus_info"),
+            "device_path": self.stream.get("device_path"),
+            # False while the stream is missing from MCM (camera gone, MCM
+            # restarting); the relay keeps retrying through the grace period.
+            "in_mcm": self.stream.get("in_mcm", True),
             "stream_key": self.stream_key,
             "rtmp_url": self.rtmp_url,
             "enabled": self.enabled,
@@ -626,30 +658,35 @@ class RelayManager:
         self.relays: List[Relay] = []
         for i, s in enumerate(streams):
             self.relays.append(Relay(i, s))
-        # Surface name→key collisions loudly: two MCM streams whose names
-        # resolve to the same number (or two number-less streams sharing a
-        # positional fallback key) would both publish to the same bom_camNN
-        # bucket and fight over the RTMP publisher slot ("Already
-        # publishing" forever). This is an operator misconfiguration in
-        # BlueOS, so we log it rather than silently remap.
-        seen: Dict[str, int] = {}
-        for r in self.relays:
-            if not r.stream_key:
-                continue
-            if r.stream_key in seen:
-                logger.error(
-                    "Cloud relay: stream key %r is claimed by both cam %d "
-                    "(%r) and cam %d (%r) — both will publish to the same "
-                    "RTMP bucket and collide. Rename the streams in BlueOS "
-                    "so each maps to a distinct number.",
-                    r.stream_key,
-                    seen[r.stream_key],
-                    self.relays[seen[r.stream_key]].stream.get("name"),
-                    r.index,
-                    r.stream.get("name"),
-                )
-            else:
-                seen[r.stream_key] = r.index
+        self._next_index = len(self.relays)
+        self._reconcile_lock = threading.Lock()
+
+    def reconcile(self, streams: List[Dict[str, Any]]) -> None:
+        """Match the relays to `streams` (keyed by `keyed_streams`).
+
+        Existing relays take the fresh stream details in place; new keys get
+        a relay, started if enabled; keys no longer listed are stopped. The
+        caller decides how long a vanished stream stays listed.
+        """
+        with self._reconcile_lock:
+            wanted = {s["stream_key"]: s for s in streams}
+            current = {r.stream_key: r for r in self.relays}
+            added: List[Relay] = []
+            for key, s in wanted.items():
+                if key in current:
+                    current[key].update_stream(s)
+                else:
+                    added.append(Relay(self._next_index, s))
+                    self._next_index += 1
+            removed = [r for key, r in current.items() if key not in wanted]
+            self.relays = [r for r in self.relays if r.stream_key in wanted] + added
+        for r in removed:
+            logger.warning(f"[relay{r.index}] {r.stream_key} gone from MCM; stopping relay")
+            r.stop()
+        for r in added:
+            logger.info(f"[relay{r.index}] new MCM stream {r.stream.get('name')!r} -> {r.stream_key}")
+            if r.enabled:
+                r.start()
 
     def start_all(self):
         if not self.relays:
@@ -686,6 +723,37 @@ class RelayManager:
 _lock = threading.Lock()
 _manager: Optional[RelayManager] = None
 _streams_provider: Optional[Callable[[], List[Dict[str, Any]]]] = None
+_logged_collisions: set = set()
+
+
+def keyed_streams(streams: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Tag each MCM stream with its RTMP key, one stream per key.
+
+    Two streams whose names resolve to the same number (or two number-less
+    streams sharing a positional fallback key) would publish to the same
+    bom_camNN bucket and fight over the RTMP publisher slot ("Already
+    publishing" forever). That is an operator misconfiguration in BlueOS, so
+    the first stream keeps the key and the clash is logged (once) rather
+    than silently remapped.
+    """
+    out: Dict[str, Dict[str, Any]] = {}
+    for i, s in enumerate(streams):
+        key = _stream_key_for_stream(i, s)
+        if not key:
+            continue
+        if key in out:
+            clash = (key, out[key].get("name"), s.get("name"))
+            if clash not in _logged_collisions:
+                _logged_collisions.add(clash)
+                logger.error(
+                    "Cloud relay: stream key %r is claimed by both %r and %r; "
+                    "only %r is relayed. Rename the streams in BlueOS so each "
+                    "maps to a distinct number.",
+                    key, clash[1], clash[2], clash[1],
+                )
+            continue
+        out[key] = {**s, "stream_key": key}
+    return list(out.values())
 
 
 def _read_enabled() -> bool:
@@ -712,16 +780,13 @@ def _stream_enabled(stream_key: str) -> bool:
 
 def stream_entries() -> List[Dict[str, Any]]:
     """Current MCM streams with their RTMP keys, whether or not the relay
-    is running. Keys are computed exactly as RelayManager does."""
+    is running. The provider normally hands back `keyed_streams` output."""
     with _lock:
         provider = _streams_provider
     streams = (provider() if provider else None) or []
-    out = []
-    for i, s in enumerate(streams):
-        key = _stream_key_for_stream(i, s)
-        if key:
-            out.append({**s, "stream_key": key})
-    return out
+    if all("stream_key" in s for s in streams):
+        return list(streams)
+    return keyed_streams(streams)
 
 
 def relay_status(stream_key: str) -> Optional[Dict[str, Any]]:
@@ -789,7 +854,7 @@ def start_now() -> None:
     if provider is None:
         logger.warning("Cloud relay start requested before configure()")
         return
-    streams = provider() or []
+    streams = stream_entries()
     if not streams:
         logger.warning("Cloud relay: no streams from MCM; nothing to relay")
         return
@@ -807,6 +872,20 @@ def stop_now() -> None:
         _manager = None
     if mgr is not None:
         mgr.stop_all()
+
+
+def sync() -> None:
+    """Bring the relays in line with the provider's current stream list.
+
+    Called after every MCM poll. Starts the manager if the relay is on but
+    had nothing to relay yet (e.g. MCM had no streams at boot).
+    """
+    with _lock:
+        mgr = _manager
+    if mgr is not None:
+        mgr.reconcile(stream_entries())
+    elif _read_enabled() and stream_entries():
+        start_now()
 
 
 def apply_settings_change() -> None:

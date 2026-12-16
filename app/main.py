@@ -22,11 +22,14 @@ from system_telemetry import get_all_telemetry
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+# The UI and remote clients poll /status every second or two; per-request
+# access lines were rotating relay diagnostics out of the container log.
+logging.getLogger("werkzeug").setLevel(logging.WARNING)
 
 app = Flask(__name__)
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
 
-VERSION = "1.0.44"
+VERSION = "1.0.45"
 
 MCM_BASE = os.environ.get("MCM_BASE", DEFAULT_MCM_BASE).rstrip("/")
 
@@ -43,6 +46,19 @@ _bitrate_errors: Dict[str, str] = {}
 BITRATE_REAPPLY_ATTEMPTS = 12
 BITRATE_REAPPLY_INTERVAL_S = 10.0
 
+# The stream list is re-read from MCM continuously, not just at boot: a USB
+# hub reset renumbers every /dev/video node, and MCM restarts or recreates
+# streams while recovering. A stream missing from MCM keeps its relay
+# (retrying with backoff) for STREAM_GONE_GRACE_S before it is dropped, so a
+# camera that comes back within that window resumes without intervention.
+STREAM_POLL_S = float(os.environ.get("MCM_STREAM_POLL_S", "5"))
+STREAM_GONE_GRACE_S = float(os.environ.get("STREAM_GONE_GRACE_S", "600"))
+# stream_key -> (monotonic time last listed by MCM, stream entry)
+_stream_last_seen: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_streams_merge_lock = threading.Lock()
+_mcm_poll_error: Optional[str] = None
+_poller_started = False
+
 
 def _set_boot_stage(stage: str) -> None:
     global boot_stage
@@ -57,11 +73,76 @@ def _current_streams_snapshot() -> List[Dict[str, Any]]:
         return list(streams_snapshot)
 
 
+def _apply_mcm_streams(live: List[Dict[str, Any]]) -> None:
+    """Fold a fresh MCM listing into streams_snapshot.
+
+    Streams MCM lists are refreshed (device path and port included); streams
+    it no longer lists stay in the snapshot, marked in_mcm=False, until they
+    have been missing for STREAM_GONE_GRACE_S.
+    """
+    global streams_snapshot
+    with _streams_merge_lock:
+        now = time.monotonic()
+        listed = set()
+        for s in cloud_relay.keyed_streams(live):
+            listed.add(s["stream_key"])
+            _stream_last_seen[s["stream_key"]] = (now, s)
+        merged = []
+        for key, (seen, s) in sorted(_stream_last_seen.items()):
+            if key in listed:
+                merged.append({**s, "in_mcm": True})
+            elif now - seen > STREAM_GONE_GRACE_S:
+                logger.warning("%s (%s) missing from MCM for %.0fs; dropping it",
+                               key, s.get("name"), now - seen)
+                del _stream_last_seen[key]
+            else:
+                merged.append({**s, "in_mcm": False})
+        with _state_lock:
+            streams_snapshot = merged
+
+
+def _poll_streams_once() -> None:
+    global _mcm_poll_error, boot_stage, boot_error
+    try:
+        live = list_h264_rtsp_streams(base=MCM_BASE)
+    except Exception as e:
+        # MCM down or restarting: keep relaying from the last known list.
+        if _mcm_poll_error is None:
+            logger.warning("MCM /streams poll failed (%s); keeping last known streams", e)
+        _mcm_poll_error = str(e)
+        return
+    if _mcm_poll_error is not None:
+        logger.info("MCM /streams answering again (%d stream(s))", len(live))
+        _mcm_poll_error = None
+    _apply_mcm_streams(live)
+    with _state_lock:
+        if boot_stage == "mcm_error" and streams_snapshot:
+            # MCM had no streams at boot but has some now.
+            boot_stage, boot_error = "ready", None
+    cloud_relay.sync()
+
+
+def _stream_poller() -> None:
+    while True:
+        time.sleep(STREAM_POLL_S)
+        try:
+            _poll_streams_once()
+        except Exception:
+            logger.exception("Stream poll failed")
+
+
+def _start_stream_poller() -> None:
+    global _poller_started
+    with _state_lock:
+        if _poller_started:
+            return
+        _poller_started = True
+    threading.Thread(target=_stream_poller, daemon=True, name="mcm-stream-poller").start()
+
+
 def _start_cloud_from_boot_streams(streams: List[Dict[str, Any]]) -> None:
     """Cloud fast-path: start RTMP as soon as MCM lists streams."""
-    global streams_snapshot
-    with _state_lock:
-        streams_snapshot = list(streams)
+    _apply_mcm_streams(streams)
     try:
         cloud_relay.configure(_current_streams_snapshot)
         cloud_relay.start_if_enabled()
@@ -79,10 +160,13 @@ def _boot_worker():
                 on_stage=_set_boot_stage,
                 on_streams=_start_cloud_from_boot_streams,
             )
+            # streams_snapshot was already set by the on_streams callback.
             with _state_lock:
                 boot_stage = stage
-                streams_snapshot = list(streams)
                 boot_error = err
+            # Poll MCM from here on, including after mcm_error: streams that
+            # appear later are picked up without a /boot/retry.
+            _start_stream_poller()
             if err:
                 logger.error(err)
                 return
@@ -102,6 +186,7 @@ def _boot_worker():
             with _state_lock:
                 boot_error = str(e)
                 boot_stage = "error"
+            _start_stream_poller()
 
 
 def _reapply_saved_bitrates() -> None:
@@ -145,6 +230,12 @@ def _stream_object(entry: Dict[str, Any], devices: Optional[List[Dict[str, Any]]
         try:
             device = dweos_client.find_device(entry.get("bus_info"), entry.get("device_path"), devices)
             camera_mbps = float(dweos_client.bitrate_control(device).get("value"))
+            want = prefs["bitrate_mbps"]
+            if want is None or abs(camera_mbps - want) <= 0.05:
+                # Camera found and as wanted: an earlier failure (e.g. while
+                # it was unplugged) no longer applies.
+                _bitrate_errors.pop(key, None)
+                error = dweos_error
         except Exception as e:
             error = error or str(e)
     if relay is not None:
@@ -163,6 +254,7 @@ def _stream_object(entry: Dict[str, Any], devices: Optional[List[Dict[str, Any]]
         "relay_error": relay["last_error"] if relay else "",
         "bitrate_mbps_desired": prefs["bitrate_mbps"],
         "bitrate_mbps_camera": camera_mbps,
+        "in_mcm": entry.get("in_mcm", True),
         "bus_info": entry.get("bus_info"),
         "device_path": entry.get("device_path"),
         "dweos_ok": devices is not None,
@@ -225,7 +317,8 @@ def route_status():
         err = boot_error
         stage = boot_stage
     telem = get_all_telemetry()
-    warn_streams = len(snap) > 0 and len(snap) < 4
+    live = [s for s in snap if s.get("in_mcm", True)]
+    warn_streams = len(live) > 0 and len(live) < 4
     try:
         cloud_summary = cloud_relay.summary()
     except Exception:
@@ -243,7 +336,10 @@ def route_status():
             "version": VERSION,
             "boot_stage": stage,
             "boot_error": err,
-            "streams_count": len(snap),
+            "streams_count": len(live),
+            # Streams MCM stopped listing whose relays are still retrying.
+            "streams_missing": [s["stream_key"] for s in snap if not s.get("in_mcm", True)],
+            "mcm_poll_error": _mcm_poll_error,
             "streams_warning": warn_streams,
             "telemetry": telem,
             "cloud": cloud_summary,
