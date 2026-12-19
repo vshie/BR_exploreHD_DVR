@@ -75,6 +75,7 @@ What each piece does:
 | `MCM_MAX_WAIT_S` | `60` | Max wait polling `/streams` at boot |
 | `MCM_STREAM_POLL_S` | `5` | How often the stream list is re-read from MCM after boot |
 | `STREAM_GONE_GRACE_S` | `600` | How long a stream missing from MCM keeps its relay (retrying) before it is dropped |
+| `RELAY_STALL_TIMEOUT_S` | `20` | Restart a relay whose ffmpeg shows no upload progress for this long (see [Reconnect strategy](#reconnect-strategy)) |
 | `DWEOS_BASE` | *(auto)* | DWE OS REST base URL (used to set camera bitrate). Leave unset: DWE OS's port changes between boots, so it is discovered from the BlueOS helper. Set only to pin a fixed URL. |
 | `BLUEOS_HELPER_BASE` | `http://127.0.0.1:81` | BlueOS helper, whose `/v1.0/web_services` list is used to find DWE OS's current port |
 
@@ -198,6 +199,8 @@ If ffmpeg exits (RTSP source disappeared, RTMP socket dropped, container restart
 - Every wait has **0 – 2 s of uniform jitter** added on top so all four cams don't reconnect on the exact same tick after a common disturbance.
 
 A separate, longer schedule activates only when the upstream RTMP server replies `Server error: Already publishing` — i.e. it's still holding our previous publisher slot. In that case the relay backs off **5 → 10 → 20 → 40 → 80 → 90 s** (capped) and the per-cam state in the UI shows `waiting for RTMP release`. Both schedules reset the moment a pipeline runs healthily for ≥ 30 s.
+
+**Stalled uploads are restarted too.** ffmpeg's 5 s timeout covers only the RTSP input, so an upload can hang with ffmpeg still alive: a publish that never gets the RTMP server's reply, or a write blocked on a dead uplink. One relay at sea sat like that for 64 minutes, shown as `running`, after sending only its handshake. Each relay therefore reads ffmpeg's `-progress` reports; if neither the frame count nor the bytes written advance for `RELAY_STALL_TIMEOUT_S` (20 s, counted from launch until the first report), it kills that ffmpeg and the schedule above takes over. `/cloud/status` reports `stall_restarts` per cam.
 
 ## Live view
 

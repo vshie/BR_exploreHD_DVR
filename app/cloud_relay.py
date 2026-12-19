@@ -140,6 +140,17 @@ HEALTHY_RUN_S = 30.0
 RTSP_RW_TIMEOUT_FLAG = "-stimeout"
 RTSP_RW_TIMEOUT_US = 5_000_000
 
+# Upload stall watchdog. The RTSP timeout above only covers the camera side;
+# nothing times out the RTMP side, so a publish that never gets the server's
+# reply, or a write blocked on a dead uplink, leaves ffmpeg alive and the
+# relay "running" while sending nothing (seen at sea: one relay sat 64 min
+# after its RTMP handshake with 1.5 kB sent). ffmpeg reports progress on
+# stdout (-progress pipe:1) about twice a second; if neither the frame count
+# nor the bytes written advance for this long, the relay kills it and the
+# normal respawn path takes over. Long enough to ride out brief congestion
+# on a saturated uplink without adding restarts.
+RELAY_STALL_TIMEOUT_S = float(os.environ.get("RELAY_STALL_TIMEOUT_S", "20"))
+
 # Special-case backoff for the RTMP "Already publishing" reject path. When
 # our previous ffmpeg dies without cleanly tearing down its RTMP socket
 # (network glitch, abrupt MCM RTSP close, container restart, etc.), the
@@ -175,11 +186,12 @@ _STALE_PUBLISHER_PATTERNS: List[str] = [
 ]
 
 # Stderr lines that contain "failed"/"error" but are routine. The FLV muxer
-# prints "Failed to update header with correct filesize" every time the
-# output closes (RTMP isn't seekable), so it is always the last line of a
-# dying ffmpeg; letting it into last_error hid the real cause of every exit.
+# prints "Failed to update header with correct filesize/duration" every time
+# the output closes (RTMP isn't seekable), so they are always the last lines
+# of a dying ffmpeg; letting them into last_error hid the real cause of exits.
 _BENIGN_STDERR_PATTERNS: List[str] = [
     "failed to update header with correct filesize",
+    "failed to update header with correct duration",
 ]
 
 
@@ -292,6 +304,11 @@ class Relay:
         # "waiting for server to release stream key (Nth time)" rather
         # than a confusing growing restart_count.
         self.stale_publisher_waits: int = 0
+        # Monotonic time of the last advance in ffmpeg's frame count or bytes
+        # written (or of the spawn, until the first report). Read by the
+        # watchdog to kill an upload that has stopped moving.
+        self._last_progress_mono: float = 0.0
+        self.stall_restarts: int = 0
 
     def _build_cmd(self) -> List[str]:
         url = self.stream["rtsp_url"]
@@ -299,6 +316,9 @@ class Relay:
             "ffmpeg",
             "-hide_banner",
             "-loglevel", "warning",
+            # Machine-readable progress for the stall watchdog; see
+            # RELAY_STALL_TIMEOUT_S.
+            "-progress", "pipe:1",
             # TCP for the local RTSP hop. See module docstring for why:
             # with 4 cloud-relay ffmpegs + up to 4 WebRTC readers all
             # reading MCM over 127.0.0.1, UDP can drop RTP packets at
@@ -381,6 +401,25 @@ class Relay:
         except Exception as e:
             logger.debug(f"[relay{self.index}] stderr reader end: {e}")
 
+    def _progress_reader(self, proc: subprocess.Popen) -> None:
+        """Drain ffmpeg's -progress output (it blocks if the pipe fills) and
+        mark progress whenever a report's frame count or bytes written moved."""
+        current: Dict[str, str] = {}
+        last: Optional[tuple] = None
+        try:
+            for line in iter(proc.stdout.readline, b""):
+                key, _, value = line.decode(errors="replace").strip().partition("=")
+                if key != "progress":
+                    current[key] = value
+                    continue
+                # "progress=continue|end" closes each report block.
+                seen = (current.get("frame"), current.get("total_size"))
+                if seen != last:
+                    last = seen
+                    self._last_progress_mono = time.monotonic()
+        except Exception as e:
+            logger.debug(f"[relay{self.index}] progress reader end: {e}")
+
     def _start_pipeline(self) -> bool:
         self._stop_pipeline()
         if not self.rtmp_url:
@@ -401,10 +440,13 @@ class Relay:
             self._stderr_recent.clear()
         cmd = self._build_cmd()
         logger.info(f"[relay{self.index}] {' '.join(cmd)}")
+        # The stall clock starts at spawn: connecting and the first report
+        # must also happen within RELAY_STALL_TIMEOUT_S.
+        self._last_progress_mono = time.monotonic()
         try:
             self._proc = subprocess.Popen(
                 cmd,
-                stdout=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 stdin=subprocess.DEVNULL,
             )
@@ -417,6 +459,10 @@ class Relay:
             target=self._stderr_reader, daemon=True, name=f"relay-stderr-{self.index}"
         )
         self._stderr_thread.start()
+        threading.Thread(
+            target=self._progress_reader, args=(self._proc,), daemon=True,
+            name=f"relay-progress-{self.index}",
+        ).start()
         time.sleep(1.0)
         if self._proc.poll() is not None:
             # Don't try to read stderr here — the dedicated reader
@@ -476,9 +522,25 @@ class Relay:
             with self._lock:
                 proc = self._proc
             if proc is not None and proc.poll() is None:
-                # ffmpeg is alive — just tick.
-                time.sleep(WATCHDOG_INTERVAL_S)
-                continue
+                stalled_for = time.monotonic() - self._last_progress_mono
+                if stalled_for <= RELAY_STALL_TIMEOUT_S:
+                    # ffmpeg is alive and moving — just tick.
+                    time.sleep(WATCHDOG_INTERVAL_S)
+                    continue
+                # Alive but stuck (see RELAY_STALL_TIMEOUT_S): kill it and
+                # fall through to the normal respawn path below.
+                self.stall_restarts += 1
+                logger.warning(
+                    f"[relay{self.index}] {self.stream_key} upload stalled: no "
+                    f"progress from ffmpeg for {stalled_for:.0f}s; restarting"
+                )
+                self._stop_pipeline()
+                if self._stderr_thread:
+                    self._stderr_thread.join(timeout=1.0)
+                # After the dying ffmpeg's own stderr, so it isn't overwritten.
+                self.last_error = (
+                    f"upload stalled: no progress for {stalled_for:.0f}s; restarted"
+                )
             if self._stop.is_set():
                 break
             exit_code = proc.returncode if proc is not None else None
@@ -644,6 +706,7 @@ class Relay:
             "ff_errors": self.ff_errors,
             "restart_count": self.restart_count,
             "stale_publisher_waits": self.stale_publisher_waits,
+            "stall_restarts": self.stall_restarts,
             "stale_publisher_consecutive": self._stale_publisher_consecutive,
             "stale_publisher_next_wait_s": int(next_wait_s),
             "rtsp_rw_timeout_us": RTSP_RW_TIMEOUT_US,
@@ -941,6 +1004,7 @@ def status() -> Dict[str, Any]:
         "reconnect_jitter_s": float(RECONNECT_JITTER_S),
         "rtsp_rw_timeout_us": RTSP_RW_TIMEOUT_US,
         "healthy_run_s": int(HEALTHY_RUN_S),
+        "relay_stall_timeout_s": RELAY_STALL_TIMEOUT_S,
     }
 
 
