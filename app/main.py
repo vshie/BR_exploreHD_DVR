@@ -29,7 +29,7 @@ logging.getLogger("werkzeug").setLevel(logging.WARNING)
 app = Flask(__name__)
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
 
-VERSION = "1.0.45"
+VERSION = "1.0.46"
 
 MCM_BASE = os.environ.get("MCM_BASE", DEFAULT_MCM_BASE).rstrip("/")
 
@@ -200,6 +200,15 @@ def _reapply_saved_bitrates() -> None:
         for e in cloud_relay.stream_entries()
         if get_stream_prefs(e["stream_key"]).get("bitrate_mbps") is not None
     }
+    for key in pending:
+        saved = get_stream_prefs(key)["bitrate_mbps"]
+        clamped = min(max(saved, dweos_client.BITRATE_MIN_MBPS), dweos_client.BITRATE_MAX_MBPS)
+        if clamped != saved:
+            # Saved by a version that allowed a wider range.
+            logger.warning("Saved bitrate %.2f Mbps for %s is outside %g-%g; using %.2f",
+                           saved, key, dweos_client.BITRATE_MIN_MBPS,
+                           dweos_client.BITRATE_MAX_MBPS, clamped)
+            set_stream_pref(key, bitrate_mbps=clamped)
     for attempt in range(BITRATE_REAPPLY_ATTEMPTS):
         for key, entry in list(pending.items()):
             want = get_stream_prefs(key)["bitrate_mbps"]

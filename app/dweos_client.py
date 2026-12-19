@@ -40,7 +40,10 @@ HELPER_BASE = os.environ.get("BLUEOS_HELPER_BASE", "http://127.0.0.1:81").rstrip
 DWEOS_HOST = urlparse(HELPER_BASE).hostname or "127.0.0.1"
 TIMEOUT_S = 5.0
 
-BITRATE_MIN_MBPS = 1.0
+# Measured on exploreHD at 1280x720/20 fps, GOP 29: below ~3 Mbps the encoder
+# stops following the setting on busy scenes (set 1 or 2, sends ~3), so a lower
+# value would only misreport what goes over the uplink.
+BITRATE_MIN_MBPS = 3.0
 BITRATE_MAX_MBPS = 10.0
 # DWE OS stores bitrate as integer bps; allow rounding on read-back.
 _READBACK_TOLERANCE_MBPS = 0.05

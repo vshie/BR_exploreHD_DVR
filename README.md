@@ -100,7 +100,7 @@ are addressed by their RTMP stream key (`bom_camNN`, see below).
 | GET | `/api/streams/<key>` | — | One stream (404 if unknown) |
 | POST | `/api/streams/<key>/start` | — | Resume cloud upload for this stream |
 | POST | `/api/streams/<key>/stop` | — | Stop cloud upload for this stream |
-| POST | `/api/streams/<key>/bitrate` | `{"mbps": 1-10}` | Set the camera's H.264 bitrate |
+| POST | `/api/streams/<key>/bitrate` | `{"mbps": 3-10}` | Set the camera's H.264 bitrate |
 
 - **Start/stop is sticky.** By default every stream uploads. A stop is saved
   in the settings file and survives extension restarts and Pi reboots until a
@@ -111,10 +111,17 @@ are addressed by their RTMP stream key (`bom_camNN`, see below).
   and re-applies them when a camera reconnects. DWE OS gets a different port
   on each boot, so the extension looks it up in the BlueOS helper's service
   list, caches it, and looks again if a request fails. The change is
-  applied live, confirmed by reading it back, and saved here too; at startup
-  the extension re-applies the saved value if DWE OS reports something else.
-  Returns 400 outside 1–10 Mbps and 502 if DWE OS can't be reached or doesn't
+  applied live and saved here too; at startup the extension re-applies the
+  saved value if DWE OS reports something else. The read-back after a set
+  checks DWE OS's stored value, which DWE OS doesn't re-read from the camera,
+  so measure the stream to know what the encoder actually sends.
+  Returns 400 outside 3–10 Mbps and 502 if DWE OS can't be reached or doesn't
   confirm the value (the value is then not saved).
+- **3 Mbps is the floor.** Measured on exploreHD at 1280×720, 20 fps, GOP 29:
+  the encoder follows the setting live from 3 Mbps up, but below that it
+  stops following it on busy scenes (set to 1 or 2, it still sent ~3 Mbps).
+  Actual output runs ~5–20% above the setting. A saved value outside 3–10
+  from an older version is moved to the nearest end of that range at startup.
 - **Cameras are matched by USB hub port** (`bus_info`, from MCM), never by
   `/dev/videoN`, which changes on every re-enumeration. exploreHD cameras all
   share one serial number, so the port is their only stable identity: don't
