@@ -29,7 +29,7 @@ logging.getLogger("werkzeug").setLevel(logging.WARNING)
 app = Flask(__name__)
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
 
-VERSION = "1.0.47"
+VERSION = "1.0.48"
 
 MCM_BASE = os.environ.get("MCM_BASE", DEFAULT_MCM_BASE).rstrip("/")
 
@@ -137,6 +137,10 @@ def _start_stream_poller() -> None:
         if _poller_started:
             return
         _poller_started = True
+    # The poller's sync() reads streams through this provider. Boot only sets
+    # it when MCM answered in time, so without this a boot that ended in
+    # mcm_error never started relays once MCM recovered.
+    cloud_relay.configure(_current_streams_snapshot)
     threading.Thread(target=_stream_poller, daemon=True, name="mcm-stream-poller").start()
 
 
