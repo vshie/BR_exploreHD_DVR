@@ -53,12 +53,14 @@ Design notes
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import random
 import re
 import signal
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
@@ -151,6 +153,18 @@ RTSP_RW_TIMEOUT_US = 5_000_000
 # on a saturated uplink without adding restarts.
 RELAY_STALL_TIMEOUT_S = float(os.environ.get("RELAY_STALL_TIMEOUT_S", "20"))
 
+# How a relay is built. "buffered" (default) runs relay_bridge.py: one ffmpeg
+# reads MCM's RTSP, the bridge buffers at most RELAY_MAX_BACKLOG_S of video and
+# drops whole GOPs when the upload falls behind, and a second ffmpeg uploads.
+# A single ffmpeg ("direct", the old way) reads RTSP only as fast as it can
+# upload, and MCM's RTSP server buffers the difference without limit: on a
+# congested uplink at sea that grew MCM past 1 GB until the kernel killed it,
+# twice in one day. The backlog should exceed one GOP (29 frames at 20 fps is
+# about 1.5 s), or every GOP is dropped.
+RELAY_MODE = os.environ.get("RELAY_MODE", "buffered")
+RELAY_MAX_BACKLOG_S = float(os.environ.get("RELAY_MAX_BACKLOG_S", "3"))
+_BRIDGE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "relay_bridge.py")
+
 # Special-case backoff for the RTMP "Already publishing" reject path. When
 # our previous ffmpeg dies without cleanly tearing down its RTMP socket
 # (network glitch, abrupt MCM RTSP close, container restart, etc.), the
@@ -192,6 +206,10 @@ _STALE_PUBLISHER_PATTERNS: List[str] = [
 _BENIGN_STDERR_PATTERNS: List[str] = [
     "failed to update header with correct filesize",
     "failed to update header with correct duration",
+    # Printed by an ffmpeg we stopped ("Error writing trailer ...: Immediate
+    # exit requested"); in buffered mode the input ffmpeg prints it on every
+    # stop or restart.
+    "immediate exit requested",
 ]
 
 
@@ -313,8 +331,38 @@ class Relay:
         # delivered video to this relay (0 until it has). Read by the MCM
         # supervisor as evidence that MCM's RTSP server is working.
         self._last_frame_mono: float = 0.0
+        # Latest relay_bridge counters (buffered mode): frames read from MCM,
+        # frames and GOPs dropped because the upload fell behind, backlog.
+        self.bridge_stats: Dict[str, int] = {}
 
     def _build_cmd(self) -> List[str]:
+        if RELAY_MODE != "buffered":
+            return self._build_direct_cmd()
+        url = self.stream["rtsp_url"]
+        # The RTSP input options are the same as in direct mode (see there).
+        in_cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "warning",
+            "-rtsp_transport", "tcp", RTSP_RW_TIMEOUT_FLAG, str(RTSP_RW_TIMEOUT_US),
+            "-i", url, "-c:v", "copy", "-an",
+            "-f", "flv", "-flvflags", "no_duration_filesize", "pipe:1",
+        ]
+        out_cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "warning",
+            # Machine-readable progress for the stall watchdog; the bridge
+            # forwards it. See RELAY_STALL_TIMEOUT_S.
+            "-progress", "pipe:1",
+            # Start as soon as the bridge's FLV header and decoder config are in.
+            "-probesize", "500000", "-analyzeduration", "1000000",
+            "-f", "flv", "-i", "pipe:0", "-c:v", "copy", "-an",
+            "-f", "flv", "-flvflags", "no_duration_filesize", self.rtmp_url,
+        ]
+        return [
+            sys.executable, "-u", _BRIDGE_PATH,
+            "--max-backlog", str(RELAY_MAX_BACKLOG_S),
+            "--in-cmd", json.dumps(in_cmd), "--out-cmd", json.dumps(out_cmd),
+        ]
+
+    def _build_direct_cmd(self) -> List[str]:
         url = self.stream["rtsp_url"]
         return [
             "ffmpeg",
@@ -407,9 +455,15 @@ class Relay:
 
     def _progress_reader(self, proc: subprocess.Popen) -> None:
         """Drain ffmpeg's -progress output (it blocks if the pipe fills) and
-        mark progress whenever a report's frame count or bytes written moved."""
+        mark progress whenever a report's frame count or bytes written moved.
+
+        In buffered mode the bridge adds its own counters, and also reports
+        them on their own while the upload is stuck; frames read from MCM
+        (in_frames) then mark "MCM delivers video", not frames uploaded.
+        """
         current: Dict[str, str] = {}
         last: Optional[tuple] = None
+        last_video: Optional[str] = None
         try:
             for line in iter(proc.stdout.readline, b""):
                 key, _, value = line.decode(errors="replace").strip().partition("=")
@@ -417,10 +471,18 @@ class Relay:
                     current[key] = value
                     continue
                 # "progress=continue|end" closes each report block.
+                video = current.get("in_frames", current.get("frame"))
+                if video != last_video:
+                    if last_video is not None and video not in (None, "0"):
+                        self._last_frame_mono = time.monotonic()
+                    last_video = video
+                if "in_frames" in current:
+                    self.bridge_stats = {
+                        k: int(current[k]) for k in ("in_frames", "dropped_frames", "dropped_gops", "backlog_ms")
+                        if current.get(k, "").isdigit()
+                    }
                 seen = (current.get("frame"), current.get("total_size"))
                 if seen != last:
-                    if last is not None and seen[0] != last[0] and seen[0] not in (None, "0"):
-                        self._last_frame_mono = time.monotonic()
                     last = seen
                     self._last_progress_mono = time.monotonic()
         except Exception as e:
@@ -455,6 +517,9 @@ class Relay:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 stdin=subprocess.DEVNULL,
+                # Own process group, so stopping the relay also stops the
+                # bridge's two ffmpegs (see _stop_pipeline).
+                start_new_session=True,
             )
         except Exception as e:
             logger.exception(f"[relay{self.index}] Popen failed: {e}")
@@ -501,15 +566,23 @@ class Relay:
             proc = self._proc
             self._proc = None
         if proc and proc.poll() is None:
+            # Signal the whole process group: in buffered mode that is the
+            # bridge and both of its ffmpegs, so none is left orphaned.
             try:
-                proc.send_signal(signal.SIGINT)
+                os.killpg(proc.pid, signal.SIGINT)
                 proc.wait(timeout=5)
             except Exception:
                 try:
-                    proc.kill()
+                    os.killpg(proc.pid, signal.SIGKILL)
                     proc.wait(timeout=2)
                 except Exception:
                     pass
+        elif proc:
+            # Already exited: clear anything left in its group.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
 
     def _watch_loop(self):
         # `backoff` is the *base* delay before the next respawn, ignoring
@@ -713,6 +786,9 @@ class Relay:
             "restart_count": self.restart_count,
             "stale_publisher_waits": self.stale_publisher_waits,
             "stall_restarts": self.stall_restarts,
+            # Buffered mode: frames read from MCM, frames/GOPs dropped because
+            # the upload fell behind, and the current backlog (ms of video).
+            "bridge": dict(self.bridge_stats),
             "stale_publisher_consecutive": self._stale_publisher_consecutive,
             "stale_publisher_next_wait_s": int(next_wait_s),
             "rtsp_rw_timeout_us": RTSP_RW_TIMEOUT_US,
@@ -1020,6 +1096,8 @@ def status() -> Dict[str, Any]:
         "rtsp_rw_timeout_us": RTSP_RW_TIMEOUT_US,
         "healthy_run_s": int(HEALTHY_RUN_S),
         "relay_stall_timeout_s": RELAY_STALL_TIMEOUT_S,
+        "relay_mode": RELAY_MODE,
+        "relay_max_backlog_s": RELAY_MAX_BACKLOG_S,
     }
 
 

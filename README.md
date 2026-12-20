@@ -76,6 +76,8 @@ What each piece does:
 | `MCM_STREAM_POLL_S` | `5` | How often the stream list is re-read from MCM after boot |
 | `STREAM_GONE_GRACE_S` | `600` | How long a stream missing from MCM keeps its relay (retrying) before it is dropped |
 | `RELAY_STALL_TIMEOUT_S` | `20` | Restart a relay whose ffmpeg shows no upload progress for this long (see [Reconnect strategy](#reconnect-strategy)) |
+| `RELAY_MODE` | `buffered` | `buffered`: drop whole GOPs when the upload falls behind (see [Dropping video instead of filling MCM's memory](#dropping-video-instead-of-filling-mcms-memory)). `direct`: the old single-ffmpeg relay |
+| `RELAY_MAX_BACKLOG_S` | `3` | Most video a relay holds before dropping GOPs. Keep it above one GOP (about 1.5 s at GOP 29, 20 fps) |
 | `DWEOS_BASE` | *(auto)* | DWE OS REST base URL (used to set camera bitrate). Leave unset: DWE OS's port changes between boots, so it is discovered from the BlueOS helper. Set only to pin a fixed URL. |
 | `BLUEOS_HELPER_BASE` | `http://127.0.0.1:81` | BlueOS helper, whose `/v1.0/web_services` list is used to find DWE OS's current port |
 | `BLUEOS_COMMANDER_BASE` | `http://127.0.0.1/commander` | BlueOS commander, used by the MCM supervisor to read MCM's memory and restart it |
@@ -205,15 +207,23 @@ An MCM restart briefly stops every stream, and MCM may attach streams to differe
 
 ## Cloud RTMP relay
 
-Per cam, the extension spawns:
+Per cam, the extension runs `relay_bridge.py`, which connects two ffmpegs through a small buffer:
 
 ```
-ffmpeg -rtsp_transport tcp \
-       -stimeout 5000000 \
-       -i <rtsp_url_from_mcm> \
-       -c:v copy -an -f flv \
-       rtmp://35.83.28.160/live/bom_cam0N
+ffmpeg -rtsp_transport tcp -stimeout 5000000 -i <rtsp_url_from_mcm> \
+       -c:v copy -an -f flv pipe:1                     # input: reads MCM
+   → relay_bridge buffer (at most RELAY_MAX_BACKLOG_S of video)
+ffmpeg -f flv -i pipe:0 -c:v copy -an -f flv \
+       rtmp://35.83.28.160/live/bom_cam0N              # output: uploads
 ```
+
+### Dropping video instead of filling MCM's memory
+
+The bridge reads the input ffmpeg **continuously**, whatever the upload is doing, and keeps at most `RELAY_MAX_BACKLOG_S` (3 s) of video. When the uplink can't carry the stream, it **drops the oldest whole GOPs** (from one keyframe up to the next); if none is left, it discards incoming frames until the next keyframe. Viewers see a skip or freeze, never a corrupted frame, and the bridge holds about 1–2 MB per stream.
+
+Why: with a single ffmpeg reading RTSP and uploading, a slow uplink made it read RTSP only as fast as it could upload, and MCM's RTSP server buffers the difference **without limit** (its per-stream `appsrc` has `max-bytes=0`, `block=false`). At sea, with four 3 Mbps streams on a 3.5–10 Mbps link, MCM grew past 1 GB and was killed by the kernel twice in one day.
+
+`/cloud/status` shows each relay's `bridge` counters: `in_frames` (read from MCM), `dropped_frames`, `dropped_gops` and `backlog_ms`. The stall check watches the upload side. Frames read from MCM, not frames uploaded, tell the MCM supervisor that MCM is delivering video, so a stuck upload never causes an MCM restart. `RELAY_MODE=direct` restores the single-ffmpeg relay.
 
 `-c:v copy` means **no re-encoding** — the relay is essentially free CPU-wise and just remuxes the existing H.264 elementary stream into FLV/RTMP. `-an` drops audio. `-stimeout 5000000` is a 5 s socket I/O timeout on the RTSP input, so a dead uplink causes ffmpeg to exit promptly instead of hanging on kernel timeouts. The destination RTMP server URL is intentionally hardcoded; on/off is the only operator-facing knob. The toggle persists in `.br_explorehd_dvr_settings.json` under the bind mount so it survives container/image rebuilds.
 
