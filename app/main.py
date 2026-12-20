@@ -15,8 +15,10 @@ from flask import Flask, jsonify, request, send_file
 
 import cloud_relay
 import dweos_client
+import mcm_supervisor
+import stream_keeper
 from boot_manager import run_boot_sequence
-from mcm_client import DEFAULT_MCM_BASE, fetch_streams_raw, kick_streams, list_h264_rtsp_streams
+from mcm_client import DEFAULT_MCM_BASE, fetch_streams_raw, kick_streams, list_h264_rtsp_streams, parse_streams
 from settings_store import get_stream_prefs, load_settings, save_settings, set_stream_pref
 from system_telemetry import get_all_telemetry
 
@@ -29,7 +31,7 @@ logging.getLogger("werkzeug").setLevel(logging.WARNING)
 app = Flask(__name__)
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
 
-VERSION = "1.0.48"
+VERSION = "1.0.49"
 
 MCM_BASE = os.environ.get("MCM_BASE", DEFAULT_MCM_BASE).rstrip("/")
 
@@ -58,6 +60,9 @@ _stream_last_seen: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _streams_merge_lock = threading.Lock()
 _mcm_poll_error: Optional[str] = None
 _poller_started = False
+
+supervisor = mcm_supervisor.McmSupervisor(MCM_BASE)
+keeper = stream_keeper.StreamKeeper(MCM_BASE, memory_ok=supervisor.memory_ok)
 
 
 def _set_boot_stage(stage: str) -> None:
@@ -104,7 +109,8 @@ def _apply_mcm_streams(live: List[Dict[str, Any]]) -> None:
 def _poll_streams_once() -> None:
     global _mcm_poll_error, boot_stage, boot_error
     try:
-        live = list_h264_rtsp_streams(base=MCM_BASE)
+        raw = fetch_streams_raw(base=MCM_BASE)
+        live = parse_streams(raw, base=MCM_BASE)
     except Exception as e:
         # MCM down or restarting: keep relaying from the last known list.
         if _mcm_poll_error is None:
@@ -120,6 +126,10 @@ def _poll_streams_once() -> None:
             # MCM had no streams at boot but has some now.
             boot_stage, boot_error = "ready", None
     cloud_relay.sync()
+    try:
+        keeper.observe(raw)
+    except Exception:
+        logger.exception("Stream keeper failed")
 
 
 def _stream_poller() -> None:
@@ -142,6 +152,8 @@ def _start_stream_poller() -> None:
     # mcm_error never started relays once MCM recovered.
     cloud_relay.configure(_current_streams_snapshot)
     threading.Thread(target=_stream_poller, daemon=True, name="mcm-stream-poller").start()
+    if mcm_supervisor.ENABLED:
+        threading.Thread(target=supervisor.run_forever, daemon=True, name="mcm-supervisor").start()
 
 
 def _start_cloud_from_boot_streams(streams: List[Dict[str, Any]]) -> None:
@@ -356,6 +368,11 @@ def route_status():
             "streams_warning": warn_streams,
             "telemetry": telem,
             "cloud": cloud_summary,
+            "mcm_supervisor": supervisor.status(),
+            "stream_keeper": {
+                "enabled": stream_keeper.ENABLED,
+                "missing": [w["name"] for w in keeper.status() if not w["in_mcm"]],
+            },
         }
     )
     resp.headers["Cache-Control"] = "no-store"
@@ -593,6 +610,31 @@ def api_stream_bitrate(stream_key: str):
     _bitrate_errors.pop(stream_key, None)
     devices, err = _dweos_devices()
     return jsonify({"success": True, "stream": _stream_object(entry, devices, err)})
+
+
+@app.route("/api/wanted_streams", methods=["GET"])
+def api_wanted_streams():
+    return jsonify({"success": True, "enabled": stream_keeper.ENABLED, "wanted_streams": keeper.status()})
+
+
+@app.route("/api/wanted_streams/<name>", methods=["DELETE"])
+def api_wanted_stream_forget(name: str):
+    """Stop re-creating `name`. Do this before deleting a stream in MCM on purpose."""
+    if not keeper.forget(name):
+        return jsonify({"success": False, "message": f"Unknown wanted stream {name!r}"}), 404
+    return jsonify({"success": True, "wanted_streams": keeper.status()})
+
+
+@app.route("/api/wanted_streams/relearn", methods=["POST"])
+def api_wanted_streams_relearn():
+    """Replace the wanted streams with MCM's current streams (after a deliberate
+    change in MCM, e.g. moving a stream to another camera)."""
+    try:
+        raw = fetch_streams_raw(base=MCM_BASE)
+    except Exception as e:
+        return jsonify({"success": False, "message": f"MCM /streams failed: {e}"}), 502
+    keeper.relearn(raw)
+    return jsonify({"success": True, "wanted_streams": keeper.status()})
 
 
 @app.route("/boot/retry", methods=["POST"])

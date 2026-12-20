@@ -309,6 +309,10 @@ class Relay:
         # watchdog to kill an upload that has stopped moving.
         self._last_progress_mono: float = 0.0
         self.stall_restarts: int = 0
+        # Monotonic time ffmpeg's frame count last advanced, i.e. MCM last
+        # delivered video to this relay (0 until it has). Read by the MCM
+        # supervisor as evidence that MCM's RTSP server is working.
+        self._last_frame_mono: float = 0.0
 
     def _build_cmd(self) -> List[str]:
         url = self.stream["rtsp_url"]
@@ -415,6 +419,8 @@ class Relay:
                 # "progress=continue|end" closes each report block.
                 seen = (current.get("frame"), current.get("total_size"))
                 if seen != last:
+                    if last is not None and seen[0] != last[0] and seen[0] not in (None, "0"):
+                        self._last_frame_mono = time.monotonic()
                     last = seen
                     self._last_progress_mono = time.monotonic()
         except Exception as e:
@@ -962,6 +968,15 @@ def apply_settings_change() -> None:
 def is_running() -> bool:
     with _lock:
         return _manager is not None
+
+
+def last_video_age_s() -> Optional[float]:
+    """Seconds since any relay last received a new frame from MCM, or None if
+    none has (relay off, or nothing received since its relays started)."""
+    with _lock:
+        mgr = _manager
+    stamps = [r._last_frame_mono for r in (mgr.relays if mgr else []) if r._last_frame_mono]
+    return time.monotonic() - max(stamps) if stamps else None
 
 
 def status() -> Dict[str, Any]:

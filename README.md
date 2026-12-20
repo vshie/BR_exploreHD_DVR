@@ -78,6 +78,16 @@ What each piece does:
 | `RELAY_STALL_TIMEOUT_S` | `20` | Restart a relay whose ffmpeg shows no upload progress for this long (see [Reconnect strategy](#reconnect-strategy)) |
 | `DWEOS_BASE` | *(auto)* | DWE OS REST base URL (used to set camera bitrate). Leave unset: DWE OS's port changes between boots, so it is discovered from the BlueOS helper. Set only to pin a fixed URL. |
 | `BLUEOS_HELPER_BASE` | `http://127.0.0.1:81` | BlueOS helper, whose `/v1.0/web_services` list is used to find DWE OS's current port |
+| `BLUEOS_COMMANDER_BASE` | `http://127.0.0.1/commander` | BlueOS commander, used by the MCM supervisor to read MCM's memory and restart it |
+| `STREAM_KEEPER_ENABLED` | `1` | `0` turns off re-creating streams MCM drops (see [Stream keeper](#stream-keeper)) |
+| `STREAM_KEEPER_GRACE_S` | `180` | How long a wanted stream must be missing from MCM before it is re-created |
+| `MCM_SUPERVISOR_ENABLED` | `1` | `0` turns off restarting MCM (see [MCM supervisor](#mcm-supervisor)) |
+| `MCM_SUPERVISE_INTERVAL_S` | `30` | How often MCM's health is checked |
+| `MCM_HUNG_S` | `120` | Restart MCM when `/streams` has failed for this long |
+| `MCM_NO_VIDEO_S` | `180` | Restart MCM when no stream has delivered video for this long |
+| `MCM_MEMORY_LIMIT_MB` | `600` | Restart MCM when it uses more memory than this |
+| `MCM_STARTUP_GRACE_S` | `180` | No restart within this long of the extension or MCM starting |
+| `MCM_RESTART_MIN_GAP_S` | `300` | Minimum gap between restarts; doubles after each one, up to 1 h |
 
 ## API
 
@@ -88,6 +98,9 @@ What each piece does:
 - `GET /cloud/status` — per-cam RTMP relay state, restart counts, errors.
 - `POST /cloud/toggle` — body `{"enabled": true|false}` — flip the persisted toggle and start/stop the relay.
 - `POST /boot/retry` — re-run MCM discovery + relay start (e.g. after fixing MCM).
+- `GET /api/wanted_streams` — the streams the keeper maintains, with their hub port and current state.
+- `DELETE /api/wanted_streams/<name>` — stop re-creating a stream. Do this **before** deleting a stream in MCM on purpose, or the keeper puts it back.
+- `POST /api/wanted_streams/relearn` — replace the wanted streams with MCM's current ones, after a deliberate change in MCM such as moving a stream to another camera.
 
 ## Remote control API
 
@@ -165,6 +178,30 @@ The stream list is re-read from MCM every `MCM_STREAM_POLL_S` (5 s), not just at
 - **New streams** (a repaired camera, a stream added in MCM) get a relay straight away.
 - **Streams MCM stops listing** keep their relay, which keeps retrying on its normal backoff, for `STREAM_GONE_GRACE_S` (10 min). They're shown as `in_mcm: false` and "missing from MCM" in the Cloud tab, and listed in `/status` → `streams_missing`. After that the relay is dropped; it comes back automatically if the stream reappears.
 - **If MCM's API doesn't answer** (MCM restarting), the last known list is kept and `/status` → `mcm_poll_error` says why.
+
+## Stream keeper
+
+MCM deletes a stream it can't restart for 300 s, and after an MCM restart it can attach streams to the wrong camera: every exploreHD camera reports the same serial number, so only the USB hub port tells them apart. The keeper re-creates streams MCM has dropped.
+
+- **It learns** every local USB H.264 stream it sees in MCM: the name, the hub port it was on when first seen, and its settings (endpoints, resolution, frame rate, options). They're saved in the settings file as `wanted_streams`. **It learns from MCM as it is when the extension starts**, so set the streams up correctly in MCM before installing, or use `relearn` after fixing them.
+- **A learned port is never changed automatically.** If MCM later shows a stream on another port, that's logged, not learned.
+- **When a wanted stream has been missing from MCM for `STREAM_KEEPER_GRACE_S`** (3 min), the keeper re-creates it with its saved settings on that port's current H.264 node. The node comes from DWE OS (the camera's device paths, by port) and MCM's source list (which of those offers H.264).
+- **Guardrails:** one re-create at a time, at least 60 s apart. A stream that can't be re-created, or that MCM drops again, waits 5 min, doubling up to 1 h. Nothing is done if the port's camera is absent, if another MCM stream already uses its node (reported as a conflict), or while MCM's memory is above 80% of `MCM_MEMORY_LIMIT_MB`.
+- **It doesn't repair streams MCM has moved** to the wrong camera; fix those in MCM, then `relearn`.
+
+`/status` → `stream_keeper.missing` lists wanted streams MCM doesn't have; `GET /api/wanted_streams` gives details and the last action.
+
+## MCM supervisor
+
+MCM has hung with `/streams` not answering and no video from any stream, and has grown to over 1 GB until the kernel killed it, after which it came back with a stream missing and others moved. Every `MCM_SUPERVISE_INTERVAL_S` (30 s) the supervisor checks that `/streams` answers, that some stream delivers video (a relay receiving frames, otherwise a 2 s local RTSP pull of one stream), and MCM's memory. It restarts MCM when:
+
+- `/streams` has failed for `MCM_HUNG_S` (2 min),
+- no stream has delivered video for `MCM_NO_VIDEO_S` (3 min), or
+- MCM uses more than `MCM_MEMORY_LIMIT_MB` (600 MB): a planned restart, well before the kernel would kill it (about 1.1 GB on a 2 GB Pi).
+
+The restart force-kills MCM through BlueOS commander (`docker exec blueos-core pkill -9 -f '^mavlink-camera-manager'`); BlueOS's `run-service` then relaunches MCM with its usual command, as it does after any non-zero exit. This needs no extra extension permissions. `blueos-core` itself is never restarted, since that also restarts its network services. No restart happens within `MCM_STARTUP_GRACE_S` (3 min) of the extension or MCM starting, and restarts are at least `MCM_RESTART_MIN_GAP_S` (5 min) apart, doubling after each one up to an hour and resetting after an hour without one.
+
+An MCM restart briefly stops every stream, and MCM may attach streams to different cameras when it comes back; the keeper re-creates any it drops. `/status` → `mcm_supervisor` shows MCM's pid and memory, any pending restart reason, and the restart count and last reason.
 
 ## Cloud RTMP relay
 

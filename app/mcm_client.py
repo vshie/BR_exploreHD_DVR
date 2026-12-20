@@ -1,5 +1,8 @@
 """
-Read-only client for MAVLink Camera Manager REST API (default http://127.0.0.1:6020).
+Client for MAVLink Camera Manager REST API (default http://127.0.0.1:6020).
+
+Reads streams and video sources; the only write is `create_stream`, used by
+the stream keeper to re-create a stream MCM has dropped.
 """
 
 import logging
@@ -124,8 +127,8 @@ def fetch_streams_raw(base: str = DEFAULT_MCM_BASE, timeout: float = 8.0) -> Lis
     return data
 
 
-def list_h264_rtsp_streams(base: str = DEFAULT_MCM_BASE, timeout: float = 8.0) -> List[Dict[str, Any]]:
-    raw = fetch_streams_raw(base=base, timeout=timeout)
+def parse_streams(raw: List[Dict[str, Any]], base: str = DEFAULT_MCM_BASE) -> List[Dict[str, Any]]:
+    """Normalized H264 RTSP streams from a raw /streams listing, sorted by name."""
     out: List[Dict[str, Any]] = []
     for item in raw:
         parsed = parse_stream_status(item, base=base)
@@ -133,6 +136,45 @@ def list_h264_rtsp_streams(base: str = DEFAULT_MCM_BASE, timeout: float = 8.0) -
             out.append(parsed)
     out.sort(key=lambda s: s["name"].lower())
     return out
+
+
+def list_h264_rtsp_streams(base: str = DEFAULT_MCM_BASE, timeout: float = 8.0) -> List[Dict[str, Any]]:
+    return parse_streams(fetch_streams_raw(base=base, timeout=timeout), base=base)
+
+
+def local_usb_stream(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Name, USB port, device and stream settings of a raw MCM stream that
+    captures H264 from a local USB camera; None for any other stream."""
+    vas = item.get("video_and_stream") or {}
+    si = vas.get("stream_information") or {}
+    ident = _video_source_identity(vas)
+    if not vas.get("name") or not ident["bus_info"] or not _is_h264_stream(si):
+        return None
+    return {
+        "name": vas["name"],
+        "port": ident["bus_info"],
+        "device_path": ident["device_path"],
+        "stream_information": si,
+    }
+
+
+def fetch_v4l(base: str = DEFAULT_MCM_BASE, timeout: float = 15.0) -> List[Dict[str, Any]]:
+    """MCM's video sources: `source` (device path), `name`, `formats`, ..."""
+    r = requests.get(f"{base}/v4l", timeout=timeout)
+    r.raise_for_status()
+    data = r.json()
+    if not isinstance(data, list):
+        raise ValueError(f"Unexpected /v4l payload: {type(data)}")
+    return data
+
+
+def create_stream(name: str, source: str, stream_information: Dict[str, Any],
+                  base: str = DEFAULT_MCM_BASE, timeout: float = 30.0) -> None:
+    """POST /streams. MCM starts the pipeline before answering."""
+    body = {"name": name, "source": source, "stream_information": stream_information}
+    r = requests.post(f"{base}/streams", json=body, timeout=timeout)
+    if r.status_code >= 400:
+        raise RuntimeError(f"MCM refused stream {name!r} on {source}: HTTP {r.status_code} {r.text[:200]}")
 
 
 def kick_streams(base: str = DEFAULT_MCM_BASE, timeout: float = 5.0) -> bool:

@@ -12,6 +12,9 @@ Persisted keys:
   each `{"enabled": bool, "bitrate_mbps": float|null}`. A stream with no
   entry uploads and keeps the camera's bitrate. Set through the remote
   control API (`/api/streams/...`), sticky until changed.
+- `wanted_streams`: MCM streams the stream keeper re-creates if MCM drops
+  them, keyed by stream name: `{"port": bus_info, "stream_information": {...}}`
+  (see app/stream_keeper.py).
 
 Old recording-era keys (`auto_record_on_boot`, `auto_download_*`,
 `browser_tz_*`, `neuralx_*`) are ignored on load and dropped on the next save.
@@ -37,6 +40,7 @@ _DEFAULTS: Dict[str, Any] = {
     # destination URL is hardcoded; this toggle is the only knob.
     "cloud_relay_enabled": True,
     "streams": {},
+    "wanted_streams": {},
 }
 
 _STREAM_DEFAULTS: Dict[str, Any] = {"enabled": True, "bitrate_mbps": None}
@@ -63,9 +67,22 @@ def _clean_stream_prefs(raw: Any) -> Dict[str, Dict[str, Any]]:
     return out
 
 
+def _clean_wanted_streams(raw: Any) -> Dict[str, Dict[str, Any]]:
+    out: Dict[str, Dict[str, Any]] = {}
+    if not isinstance(raw, dict):
+        return out
+    for name, entry in raw.items():
+        if (isinstance(name, str) and isinstance(entry, dict)
+                and isinstance(entry.get("port"), str)
+                and isinstance(entry.get("stream_information"), dict)):
+            out[name] = {"port": entry["port"], "stream_information": entry["stream_information"]}
+    return out
+
+
 def load_settings() -> Dict[str, Any]:
     out = dict(_DEFAULTS)
     out["streams"] = {}
+    out["wanted_streams"] = {}
     if not os.path.isfile(SETTINGS_PATH):
         return out
     try:
@@ -76,6 +93,7 @@ def load_settings() -> Dict[str, Any]:
         if "cloud_relay_enabled" in raw:
             out["cloud_relay_enabled"] = bool(raw["cloud_relay_enabled"])
         out["streams"] = _clean_stream_prefs(raw.get("streams"))
+        out["wanted_streams"] = _clean_wanted_streams(raw.get("wanted_streams"))
     except Exception as e:
         logger.warning("Could not read %s: %s", SETTINGS_PATH, e)
     return out
@@ -113,6 +131,18 @@ def set_stream_pref(stream_key: str, enabled: Optional[bool] = None,
         cur["streams"][stream_key] = entry
         _write(cur)
     return entry
+
+
+def get_wanted_streams() -> Dict[str, Dict[str, Any]]:
+    return load_settings()["wanted_streams"]
+
+
+def set_wanted_streams(wanted: Dict[str, Dict[str, Any]]) -> None:
+    """Replace the whole wanted-streams map."""
+    with _lock:
+        cur = load_settings()
+        cur["wanted_streams"] = _clean_wanted_streams(wanted)
+        _write(cur)
 
 
 def _write(cur: Dict[str, Any]) -> None:
