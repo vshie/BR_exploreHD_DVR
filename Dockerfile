@@ -21,7 +21,7 @@ ENV FLASK_APP=main.py
 
 EXPOSE 4444
 
-LABEL version="1.0.51"
+LABEL version="1.0.52"
 
 ARG IMAGE_NAME
 LABEL permissions='\
