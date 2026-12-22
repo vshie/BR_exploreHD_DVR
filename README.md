@@ -82,7 +82,8 @@ What each piece does:
 | `BLUEOS_HELPER_BASE` | `http://127.0.0.1:81` | BlueOS helper, whose `/v1.0/web_services` list is used to find DWE OS's current port |
 | `BLUEOS_COMMANDER_BASE` | `http://127.0.0.1/commander` | BlueOS commander, used by the MCM supervisor to read MCM's memory and restart it |
 | `STREAM_KEEPER_ENABLED` | `1` | `0` turns off re-creating streams MCM drops (see [Stream keeper](#stream-keeper)) |
-| `STREAM_KEEPER_GRACE_S` | `180` | How long a wanted stream must be missing from MCM before it is re-created |
+| `STREAM_KEEPER_GRACE_S` | `180` | How long a wanted stream must be missing from MCM, or on another camera's port, before the keeper re-creates or moves it |
+| `STREAM_KEEPER_MOVE` | `1` | `0` turns off moving streams MCM attached to the wrong camera back to their own port (they are then only logged) |
 | `MCM_SUPERVISOR_ENABLED` | `1` | `0` turns off restarting MCM (see [MCM supervisor](#mcm-supervisor)) |
 | `MCM_SUPERVISE_INTERVAL_S` | `30` | How often MCM's health is checked |
 | `MCM_HUNG_S` | `120` | Restart MCM when `/streams` has failed for this long |
@@ -183,15 +184,19 @@ The stream list is re-read from MCM every `MCM_STREAM_POLL_S` (5 s), not just at
 
 ## Stream keeper
 
-MCM deletes a stream it can't restart for 300 s, and after an MCM restart it can attach streams to the wrong camera: every exploreHD camera reports the same serial number, so only the USB hub port tells them apart. The keeper re-creates streams MCM has dropped.
+MCM deletes a stream it can't restart for 300 s, and when it starts (after a boot or a restart) it can attach saved streams to the wrong camera: every exploreHD camera reports the same name and serial number, so only the USB hub port tells them apart. On one boot MCM put C6Cam1 on camera 3's port, then refused C6Cam3 ("Streams have same source") and dropped it, so cam01 showed camera 3's view and cam03 was gone. The keeper re-creates streams MCM has dropped and moves streams MCM has put on the wrong camera back to their own.
 
 - **It learns** every local USB H.264 stream it sees in MCM: the name, the hub port it was on when first seen, and its settings (endpoints, resolution, frame rate, options). They're saved in the settings file as `wanted_streams`. **It learns from MCM as it is when the extension starts**, so set the streams up correctly in MCM before installing, or use `relearn` after fixing them.
-- **A learned port is never changed automatically.** If MCM later shows a stream on another port, that's logged, not learned.
+- **A learned port is never changed automatically.** If MCM later shows a stream on another port, that's logged, not learned, and the stream is moved back (below).
 - **When a wanted stream has been missing from MCM for `STREAM_KEEPER_GRACE_S`** (3 min), the keeper re-creates it with its saved settings on that port's current H.264 node. The node comes from DWE OS (the camera's device paths, by port) and MCM's source list (which of those offers H.264).
-- **Guardrails:** one re-create at a time, at least 60 s apart. A stream that can't be re-created, or that MCM drops again, waits 5 min, doubling up to 1 h. Nothing is done if the port's camera is absent, if another MCM stream already uses its node (reported as a conflict), or while MCM's memory is above 80% of `MCM_MEMORY_LIMIT_MB`.
-- **It doesn't repair streams MCM has moved** to the wrong camera; fix those in MCM, then `relearn`.
+- **When MCM has shown a wanted stream on another port for `STREAM_KEEPER_GRACE_S`** (3 min), the keeper moves it back: it deletes the stream in MCM and, 5 s later, re-creates it with its saved settings on its own port's H.264 node. Moves come before re-creates, because a misplaced stream usually holds the node of the stream that went missing.
+  - If its own port's node is held by another stream that is itself misplaced (a swap), that stream is deleted too and re-created on its own port at the next action.
+  - If its own camera is absent, the stream is left where it is, unless it sits on another wanted stream's port: then it's deleted so that stream can come back.
+  - A stream that disappears and reappears within the grace period is left alone. `STREAM_KEEPER_MOVE=0` turns moving off.
+  - **To move a stream to another camera on purpose** (re-cabling, swapping a camera's role), change it in MCM and then `POST /api/wanted_streams/relearn`, or the keeper moves it back after 3 min.
+- **Guardrails:** one action (re-create or move) at a time, at least 60 s apart. A stream that can't be re-created or moved, or that MCM drops again, waits 5 min, doubling up to 1 h. Nothing is done if the port's camera is absent, if a stream that belongs on that port (or one the keeper doesn't know) already uses its node (reported as a conflict), or while MCM's memory is above 80% of `MCM_MEMORY_LIMIT_MB`.
 
-`/status` → `stream_keeper.missing` lists wanted streams MCM doesn't have; `GET /api/wanted_streams` gives details and the last action.
+`/status` → `stream_keeper.missing` lists wanted streams MCM doesn't have, and `stream_keeper.misplaced` those MCM has on another camera's port; `GET /api/wanted_streams` gives details (`mcm_port`, `missing_for_s`, `misplaced_for_s`) and the last action.
 
 ## MCM supervisor
 
@@ -203,7 +208,7 @@ MCM has hung with `/streams` not answering and no video from any stream, and has
 
 The restart force-kills MCM through BlueOS commander (`docker exec blueos-core pkill -9 -f '^mavlink-camera-manager'`); BlueOS's `run-service` then relaunches MCM with its usual command, as it does after any non-zero exit. This needs no extra extension permissions. `blueos-core` itself is never restarted, since that also restarts its network services. No restart happens within `MCM_STARTUP_GRACE_S` (3 min) of the extension or MCM starting, and restarts are at least `MCM_RESTART_MIN_GAP_S` (5 min) apart, doubling after each one up to an hour and resetting after an hour without one.
 
-An MCM restart briefly stops every stream, and MCM may attach streams to different cameras when it comes back; the keeper re-creates any it drops. `/status` → `mcm_supervisor` shows MCM's pid and memory, any pending restart reason, and the restart count and last reason.
+An MCM restart briefly stops every stream, and MCM may attach streams to different cameras when it comes back; the keeper re-creates any it drops and moves back any it misplaces. `/status` → `mcm_supervisor` shows MCM's pid and memory, any pending restart reason, and the restart count and last reason.
 
 ## Cloud RTMP relay
 

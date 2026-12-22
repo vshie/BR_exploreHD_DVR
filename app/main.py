@@ -31,7 +31,7 @@ logging.getLogger("werkzeug").setLevel(logging.WARNING)
 app = Flask(__name__)
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
 
-VERSION = "1.0.50"
+VERSION = "1.0.51"
 
 MCM_BASE = os.environ.get("MCM_BASE", DEFAULT_MCM_BASE).rstrip("/")
 
@@ -343,6 +343,7 @@ def route_status():
         stage = boot_stage
     telem = get_all_telemetry()
     live = [s for s in snap if s.get("in_mcm", True)]
+    keeper_status = keeper.status()
     warn_streams = len(live) > 0 and len(live) < 4
     try:
         cloud_summary = cloud_relay.summary()
@@ -371,7 +372,9 @@ def route_status():
             "mcm_supervisor": supervisor.status(),
             "stream_keeper": {
                 "enabled": stream_keeper.ENABLED,
-                "missing": [w["name"] for w in keeper.status() if not w["in_mcm"]],
+                "missing": [w["name"] for w in keeper_status if not w["in_mcm"]],
+                # In MCM, but on another camera's hub port.
+                "misplaced": [w["name"] for w in keeper_status if w["in_mcm"] and w["mcm_port"] != w["port"]],
             },
         }
     )

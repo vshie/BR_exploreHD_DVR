@@ -177,6 +177,13 @@ def create_stream(name: str, source: str, stream_information: Dict[str, Any],
         raise RuntimeError(f"MCM refused stream {name!r} on {source}: HTTP {r.status_code} {r.text[:200]}")
 
 
+def delete_stream(name: str, base: str = DEFAULT_MCM_BASE, timeout: float = 30.0) -> None:
+    """DELETE /delete_stream?name=. MCM also removes it from its saved settings."""
+    r = requests.delete(f"{base}/delete_stream", params={"name": name}, timeout=timeout)
+    if r.status_code >= 400:
+        raise RuntimeError(f"MCM refused to delete stream {name!r}: HTTP {r.status_code} {r.text[:200]}")
+
+
 def kick_streams(base: str = DEFAULT_MCM_BASE, timeout: float = 5.0) -> bool:
     """Compat shim: MCM 0.2.4 exposes `POST /restart_streams` but the endpoint
     unconditionally returns `500 "Missing argument for restart_streams"` for
